@@ -1,0 +1,1143 @@
+# Level Auto Builder — ВСЁ В ОДНОМ ФАЙЛЕ.
+# Положите этот файл в репозиторий GitHub по пути .github/workflows/build.yml — больше ничего не нужно.
+# Код мода, mod.json и CMakeLists.txt вшиты ниже и создаются прямо во время сборки.
+# После запуска: вкладка Actions -> последний запуск -> Artifacts -> скачайте .geode для вашей платформы.
+name: Build Level Auto Builder
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - "**"
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        config:
+          - name: Android64
+            os: ubuntu-latest
+            target: Android64
+          - name: Android32
+            os: ubuntu-latest
+            target: Android32
+          - name: Windows
+            os: windows-latest
+
+    name: ${{ matrix.config.name }}
+    runs-on: ${{ matrix.config.os }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Create mod project files
+        shell: bash
+        run: |
+          mkdir -p src
+          cat > mod.json <<'MODJSON_EOF'
+          {
+            "geode": "6.0.0",
+            "gd": {
+              "win": "2.2091",
+              "android": "2.2091",
+              "mac": "2.2091",
+              "ios": "2.2091"
+            },
+            "id": "autobuilder.level-autobuilder",
+            "name": "Level Auto Builder",
+            "version": "v2.1.0",
+            "developer": "AutoBuilder",
+            "description": "Авто-постройка уровня в редакторе: длительность, блоки, декор, препятствия, триггеры, BG-триггеры, орбы/пады, сложность и каталог из 900+ функций.",
+            "tags": ["editor", "utility"]
+          }
+          MODJSON_EOF
+          cat > CMakeLists.txt <<'CMAKE_EOF'
+          cmake_minimum_required(VERSION 3.21)
+          set(CMAKE_CXX_STANDARD 20)
+          set(CMAKE_CXX_STANDARD_REQUIRED ON)
+          set(CMAKE_CXX_VISIBILITY_PRESET hidden)
+
+          if ("${CMAKE_SYSTEM_NAME}" STREQUAL "iOS" OR IOS)
+              set(CMAKE_OSX_ARCHITECTURES "arm64")
+          else()
+              set(CMAKE_OSX_ARCHITECTURES "arm64;x86_64")
+          endif()
+
+          project(LevelAutoBuilder VERSION 2.1.0)
+
+          file(GLOB_RECURSE SOURCES src/*.cpp)
+          add_library(${PROJECT_NAME} SHARED ${SOURCES})
+
+          if (NOT DEFINED ENV{GEODE_SDK})
+              message(FATAL_ERROR "Unable to find Geode SDK! Please define GEODE_SDK environment variable to point to Core")
+          else()
+              message(STATUS "Found Geode: $ENV{GEODE_SDK}")
+          endif()
+
+          add_subdirectory($ENV{GEODE_SDK} ${CMAKE_CURRENT_BINARY_DIR}/geode)
+
+          setup_geode_mod(${PROJECT_NAME})
+          CMAKE_EOF
+          cat > src/main.cpp <<'MAINCPP_EOF'
+          /*
+           * Level Auto Builder v2.1 — Geode v6 / Geometry Dash 2.2091 (всё в одном файле: src/main.cpp)
+           *
+           * Это src/main.cpp полного проекта (mod.json, CMakeLists.txt, about.md, workflow для сборки в GitHub — рядом).
+           * В mod.json поле "geode" должно совпадать с версией вашего SDK (`geode sdk version`).
+           * Сборка: geode build.  Кнопка «Auto Build» появляется в редакторе сверху по центру.
+           *
+           * Как устроено: базовый уровень (длительность, блоки, декор, препятствия, триггеры, BG-триггеры, орбы/пады,
+           * сложность, seed) + каталог функций (Features). Каждая функция из каталога добавляется в очередь
+           * и выполняется при Build. Каталог собирается из таблиц — см. catalog().
+           */
+
+          #include <Geode/Geode.hpp>
+          #include <Geode/modify/EditorUI.hpp>
+          #include <Geode/ui/Popup.hpp>
+          #include <Geode/ui/TextInput.hpp>
+          #include <Geode/ui/Notification.hpp>
+          #include <algorithm>
+          #include <cmath>
+          #include <functional>
+          #include <random>
+          #include <set>
+          #include <string>
+          #include <vector>
+
+          using namespace geode::prelude;
+
+          // ===BEGIN_LOGIC===
+
+          static const std::vector<const char*> kDiffs = {
+              "Easy", "Normal", "Casual", "Hardest", "Hard", "Hardestin", "Insane", "Inzual",
+              "Free Demon", "Practice Demon", "Easy Demon", "Peaceful Demon", "Medium Demon",
+              "Normal Demon", "Hard Demon", "Hardest Demon", "Insane Demon", "Inzual Demon",
+              "Extreme Demon", "Ultra Demon", "Pickle Demon"
+          };
+
+          // ---------- ID объектов (орбы, пады, порталы, скорости, триггеры — сверены со справочником gd.py) ----------
+          static const int ID_BLOCK = 1, ID_SPIKE = 8, ID_SMALL_SPIKE = 39, ID_SAW_SMALL = 1707;
+          static const int ID_MOVE = 901, ID_ALPHA = 1007, ID_BG = 29, ID_GROUND = 30;
+          static const int ID_CUBE = 12, ID_SPEED_NORMAL = 201;
+          static const int kBasicOrbs[] = {36, 35, 84, 67, 141, 140};   // орб/пад: жёлтый, синий, розовый
+
+          struct Params {
+              int dur = 30, blocks = 300, decor = 40, obst = 54, trig = 8, bg = 7, orbs = 36;
+              int diff = 14;   // Hard Demon
+              int seed = 0;    // 0 = случайно
+          };
+
+          struct Result {
+              int created = 0;
+              std::vector<std::string> notes;
+              std::vector<GameObject*> objs;   // всё созданное (для Undo last build)
+          };
+
+          struct Ctx {
+              static constexpr float U = 30.f, SPEED = 311.58f;
+              LevelEditorLayer* l;
+              Params p;
+              std::mt19937 rng;
+              float t;
+              int cols, start, end;
+              std::set<std::pair<int, int>> occ;   // занятые клетки (колонка, ряд)
+              std::vector<char> blocked;           // колонки секций режимов (туда ничего «лишнего» не ставим)
+              Result res;
+              int skipped = 0;
+
+              Ctx(LevelEditorLayer* layer, Params const& pr)
+                  : l(layer), p(pr), rng(pr.seed ? (unsigned)pr.seed : std::random_device{}()) {
+                  t = p.diff / float(kDiffs.size() - 1);
+                  cols = std::max(40, int(p.dur * SPEED / U));
+                  start = 14;
+                  end = cols - 8;
+                  blocked.assign(cols + 64, 0);
+              }
+              int usable() const { return end - start; }
+              int rnd(int a, int b) { if (b < a) b = a; return std::uniform_int_distribution<int>(a, b)(rng); }
+              bool chance(float c) { return std::uniform_real_distribution<float>(0.f, 1.f)(rng) < c; }
+              float X(int col) const { return col * U + 15.f; }
+              static int rowOf(float y) { return int(y / 30.f); }
+              bool isBlocked(int col) const { return col >= 0 && col < (int)blocked.size() && blocked[col]; }
+              bool isFree(int col, float y, bool region = false) const {
+                  if (!region && isBlocked(col)) return false;
+                  return !occ.count({col, rowOf(y)});
+              }
+              GameObject* tryPut(int id, int col, float y, bool region = false) {
+                  if (!isFree(col, y, region)) return nullptr;
+                  // третий параметр = noUndo
+                  GameObject* o = l->createObject(id, CCPoint{X(col), y}, true);
+                  if (!o) return nullptr;
+                  occ.insert({col, rowOf(y)});
+                  res.created++;
+                  res.objs.push_back(o);
+                  return o;
+              }
+              GameObject* putNear(int id, int col, float y, bool region = false) {
+                  int lo = region ? 2 : start - 4, hi = end + (region ? 4 : 0);
+                  for (int d = 0; d <= cols; d++)
+                      for (int sgn : {1, -1}) {
+                          if (d == 0 && sgn == -1) continue;
+                          int c = col + sgn * d;
+                          if (c < lo || c > hi) continue;
+                          if (auto o = tryPut(id, c, y, region)) return o;
+                      }
+                  return nullptr;
+              }
+          };
+
+          static EffectGameObject* fx(GameObject* o) { return typeinfo_cast<EffectGameObject*>(o); }
+
+          static ccColor3B hsv(float h, float s, float v) {
+              h = std::fmod(h, 360.f); if (h < 0) h += 360.f;
+              int i = int(h / 60.f) % 6;
+              float f = h / 60.f - std::floor(h / 60.f);
+              float p = v * (1 - s), q = v * (1 - f * s), t = v * (1 - (1 - f) * s), r, g, b;
+              switch (i) {
+                  case 0: r = v; g = t; b = p; break;
+                  case 1: r = q; g = v; b = p; break;
+                  case 2: r = p; g = v; b = t; break;
+                  case 3: r = p; g = q; b = v; break;
+                  case 4: r = t; g = p; b = v; break;
+                  default: r = v; g = p; b = q; break;
+              }
+              return ccColor3B{(GLubyte)(r * 255), (GLubyte)(g * 255), (GLubyte)(b * 255)};
+          }
+
+          // ---------- Паттерны: один символ = одна колонка ----------
+          // ^ шип | S/M/L пила (мал./сред./бол.) | A B C шип с орбом над ним (жёлт./синий/розов.) | p q r пады (жёлтый/синий/розовый) | o u k орбы (жёлтый/синий/розовый, y=75)
+          // 1..9 столбик блоков | a b c d e f g одиночный блок на ряду 1,2,3,4,6,8,10 | . пусто
+          static void cellsOf(char ch, int spike, std::vector<std::pair<int, float>>& out) {
+              out.clear();
+              switch (ch) {
+                  case '^': out.push_back({spike, 15.f}); break;
+                  case 'S': out.push_back({ID_SAW_SMALL, 22.f}); break;
+                  case 'p': out.push_back({35, 15.f}); break;
+                  case 'q': out.push_back({67, 15.f}); break;
+                  case 'r': out.push_back({140, 15.f}); break;
+                  case 'o': out.push_back({36, 75.f}); break;
+                  case 'u': out.push_back({84, 75.f}); break;
+                  case 'k': out.push_back({141, 75.f}); break;
+                  case 'M': out.push_back({1706, 30.f}); break;                          // средняя пила
+                  case 'L': out.push_back({1705, 45.f}); break;                          // большая пила
+                  case 'A': out.push_back({spike, 15.f}); out.push_back({36, 75.f}); break;   // шип + жёлтый орб над ним
+                  case 'B': out.push_back({spike, 15.f}); out.push_back({84, 75.f}); break;   // шип + синий орб
+                  case 'C': out.push_back({spike, 15.f}); out.push_back({141, 75.f}); break;  // шип + розовый орб
+                  case 'a': out.push_back({ID_BLOCK, 45.f}); break;
+                  case 'b': out.push_back({ID_BLOCK, 75.f}); break;
+                  case 'c': out.push_back({ID_BLOCK, 105.f}); break;
+                  case 'd': out.push_back({ID_BLOCK, 135.f}); break;
+                  case 'e': out.push_back({ID_BLOCK, 195.f}); break;
+                  case 'f': out.push_back({ID_BLOCK, 255.f}); break;
+                  case 'g': out.push_back({ID_BLOCK, 315.f}); break;
+                  default:
+                      if (ch >= '1' && ch <= '9')
+                          for (int h = 0; h < ch - '0'; h++) out.push_back({ID_BLOCK, 15.f + 30.f * h});
+              }
+          }
+          static bool patternFits(Ctx& c, std::string const& pat, int spike, int col, bool region) {
+              std::vector<std::pair<int, float>> cells;
+              for (int i = 0; i < (int)pat.size(); i++) {
+                  int cc = col + i;
+                  if (cc < c.start || cc > c.end) return false;
+                  cellsOf(pat[i], spike, cells);
+                  for (auto& cell : cells) if (!c.isFree(cc, cell.second, region)) return false;
+              }
+              return true;
+          }
+          static void patternPlace(Ctx& c, std::string const& pat, int spike, int col, bool region) {
+              std::vector<std::pair<int, float>> cells;
+              for (int i = 0; i < (int)pat.size(); i++) {
+                  cellsOf(pat[i], spike, cells);
+                  for (auto& cell : cells) c.tryPut(cell.first, col + i, cell.second, region);
+              }
+          }
+          static bool placePatternRandom(Ctx& c, std::string const& pat, int spike) {
+              int len = (int)pat.size(), lo = c.start + 3, hi = c.end - 3;
+              if (hi - lo + 1 < len) return false;
+              for (int tries = 0; tries < 150; tries++) {
+                  int col = c.rnd(lo, hi - len + 1);
+                  if (!c.isFree(col - 1, 15.f) || !c.isFree(col + len, 15.f)) continue; // зазор по краям
+                  if (patternFits(c, pat, spike, col, false)) { patternPlace(c, pat, spike, col, false); return true; }
+              }
+              return false;
+          }
+
+          // ---------- Секции режимов, зоны скорости, пары порталов ----------
+          static void modeSection(Ctx& c, int portal, float secs) {
+              int w = std::max(16, int(secs * Ctx::SPEED / Ctx::U)), a = -1;
+              for (int tries = 0; tries < 120 && a < 0; tries++) {
+                  int x = c.rnd(c.start + 2, std::max(c.start + 2, c.end - w - 4));
+                  if (x + w + 2 > c.end) continue;
+                  bool ok = true;
+                  for (int k = x - 2; k <= x + w + 2; k++) if (c.isBlocked(k)) { ok = false; break; }
+                  if (ok) a = x;
+              }
+              if (a < 0) { c.skipped++; return; }
+              for (int k = a - 1; k <= a + w + 1; k++) c.blocked[k] = 1;
+              c.tryPut(portal, a, 45.f, true);
+              c.tryPut(ID_CUBE, a + w, 45.f, true);
+              bool corridor = portal == 13 || portal == 111 || portal == 660;   // ship, ufo, wave
+              if (corridor) {
+                  int gapH = std::max(3, (portal == 660 ? 5 : 6) - int(c.t * 2.5f));
+                  int period = 7 - int(c.t * 3);
+                  int gs = c.rnd(1, 9 - gapH);
+                  for (int col = a + 6; col < a + w - 4; col += period) {
+                      gs = std::clamp(gs + c.rnd(-2, 2), 1, 9 - gapH);
+                      for (int w2 = 0; w2 < 2; w2++) {
+                          for (int r = 0; r < gs; r++) c.tryPut(ID_BLOCK, col + w2, 15.f + 30.f * r, true);
+                          for (int r = gs + gapH; r <= 9; r++) c.tryPut(ID_BLOCK, col + w2, 15.f + 30.f * r, true);
+                      }
+                  }
+              } else {
+                  static const char* kPat[] = {"^", "^^", "^.^", "^^^", "^..^", "1^", "^^.^^", "p..^^", "^.o.^"};
+                  int col = a + 6;
+                  while (col < a + w - 8) {
+                      std::string pt = kPat[c.rnd(0, 8)];
+                      if (patternFits(c, pt, ID_SPIKE, col, true)) patternPlace(c, pt, ID_SPIKE, col, true);
+                      col += (int)pt.size() + c.rnd(5, 9 - int(c.t * 3));
+                  }
+              }
+          }
+          static void zonePair(Ctx& c, int inId, int outId, float secs, float y = 45.f) {
+              int w = std::max(6, int(secs * Ctx::SPEED / Ctx::U));
+              for (int tries = 0; tries < 80; tries++) {
+                  int a = c.rnd(c.start + 2, std::max(c.start + 2, c.end - w - 2));
+                  if (a + w > c.end) continue;
+                  if (c.isFree(a, y, true) && c.isFree(a + w, y, true)) {
+                      c.tryPut(inId, a, y, true);
+                      c.tryPut(outId, a + w, y, true);
+                      return;
+                  }
+              }
+              c.skipped++;
+          }
+
+          // ---------- Триггеры ----------
+          static void moveTrig(Ctx& c, float dx, float dy, int easing, float dur, int n) {
+              for (int i = 0; i < n; i++) {
+                  auto o = c.putNear(ID_MOVE, c.rnd(c.start, c.end), 165.f, true);
+                  if (auto e = fx(o)) {
+                      e->m_targetGroupID = 1;
+                      e->m_moveOffset = CCPoint{dx, dy};
+                      e->m_duration = dur;
+                      e->m_easingType = static_cast<EasingType>(easing);
+                  } else c.skipped++;
+              }
+          }
+          static void alphaTrig(Ctx& c, float opacity, float dur, int n) {
+              for (int i = 0; i < n; i++) {
+                  auto o = c.putNear(ID_ALPHA, c.rnd(c.start, c.end), 165.f, true);
+                  if (auto e = fx(o)) { e->m_targetGroupID = 1; e->m_opacity = opacity; e->m_duration = dur; }
+                  else c.skipped++;
+              }
+          }
+          static void colorTrig(Ctx& c, int id, int col, ccColor3B color, float dur) {
+              auto o = c.putNear(id, col, 195.f, true);
+              if (auto e = fx(o)) { e->m_triggerTargetColor = color; e->m_duration = dur; }
+          }
+
+          // ---------- Декор (всегда в группе 1, чтобы Move/Alpha-триггеры им управляли) ----------
+          static void decorLayout(Ctx& c, int id, bool ground, int layout, int n) {
+              int col0 = c.rnd(c.start, std::max(c.start, c.end - n * 2 - 2));
+              int center = c.rnd(c.start + 3, c.end - 3);
+              float airY = c.rnd(3, 6) * 30.f + 15.f;
+              for (int i = 0; i < n; i++) {
+                  int col; float y = ground ? 15.f : airY;
+                  switch (layout) {
+                      case 0: col = c.rnd(c.start, c.end); y = ground ? 15.f : c.rnd(3, 6) * 30.f + 15.f; break;      // разброс
+                      case 1: col = col0 + i; break;                                                                 // ряд
+                      case 2: col = center + c.rnd(-3, 3); y += c.rnd(-1, 1) * 30.f * (ground ? 0 : 1); break;      // кучка
+                      case 3: col = col0 + 2 * i; break;                                                             // через одну
+                      case 4: col = col0 + i; y = 15.f + 30.f * std::min(i, 8); break;                               // диагональ вверх
+                      default: col = col0 + i; y = 15.f + 30.f * std::max(0, 8 - i); break;                          // диагональ вниз
+                  }
+                  col = std::clamp(col, c.start, c.end);
+                  y = std::max(15.f, y);
+                  if (auto o = c.putNear(id, col, y, true)) o->addToGroup(1); else c.skipped++;
+              }
+          }
+
+          // ---------- Новые процедуры (v2.1) ----------
+          struct HSV3 { float h, s, v; };
+
+          static void reserveZone(Ctx& c, float secs) {   // «передышка»: в этой зоне база и функции ничего не ставят
+              int w = std::max(8, int(secs * Ctx::SPEED / Ctx::U));
+              for (int tries = 0; tries < 120; tries++) {
+                  int x = c.rnd(c.start + 2, std::max(c.start + 2, c.end - w - 4));
+                  if (x + w + 2 > c.end) continue;
+                  bool ok = true;
+                  for (int k = x - 1; k <= x + w + 1; k++) if (c.isBlocked(k)) { ok = false; break; }
+                  if (!ok) continue;
+                  for (int k = x; k <= x + w; k++) c.blocked[k] = 1;
+                  return;
+              }
+              c.skipped++;
+          }
+          static void startPositions(Ctx& c, float everySecs) {   // старт-позиции (ID 31) через равные промежутки
+              int step = std::max(10, int(everySecs * Ctx::SPEED / Ctx::U));
+              for (int base = c.start + step; base < c.end - 6; base += step) {
+                  bool done = false;
+                  for (int d = 0; d < 12 && !done; d++)
+                      for (int sgn : {1, -1}) {
+                          int col = base + sgn * d;
+                          if (col < c.start || col > c.end) continue;
+                          bool clear = true;
+                          for (int k = -1; k <= 1 && clear; k++)
+                              for (int r = 0; r < 4; r++) if (!c.isFree(col + k, 15.f + 30.f * r)) { clear = false; break; }
+                          if (clear && c.tryPut(31, col, 45.f)) { done = true; break; }
+                      }
+                  if (!done) c.skipped++;
+              }
+          }
+          static void endTrigger(Ctx& c) { if (!c.putNear(1931, c.end + 2, 165.f, true)) c.skipped++; }
+          static void metronome(Ctx& c, int every, bool withPad) {   // равномерные шипы через всю трассу
+              for (int col = c.start + 4; col < c.end - 4; col += every) {
+                  if (withPad) {
+                      std::string pt = "p..^";
+                      if (c.isFree(col - 1, 15.f) && patternFits(c, pt, ID_SPIKE, col, false)) patternPlace(c, pt, ID_SPIKE, col, false);
+                      else c.skipped++;
+                  } else if (!(c.isFree(col - 1, 15.f) && c.isFree(col + 1, 15.f) && c.tryPut(ID_SPIKE, col, 15.f))) c.skipped++;
+              }
+          }
+          static void beatFlash(Ctx& c, float beatSecs) {   // BG мигает в такт
+              int step = std::max(2, int(beatSecs * Ctx::SPEED / Ctx::U)), n = 0, h = c.rnd(0, 359);
+              for (int col = 4; col < c.end && n < 200; col += step, n++)
+                  colorTrig(c, ID_BG, col, hsv((float)h, 0.7f, (n % 2) ? 0.55f : 0.18f), 0.15f);
+          }
+          static void alphaAt(Ctx& c, int col, float opacity, float dur) {
+              auto o = c.putNear(ID_ALPHA, col, 165.f, true);
+              if (auto e = fx(o)) { e->m_targetGroupID = 1; e->m_opacity = opacity; e->m_duration = dur; } else c.skipped++;
+          }
+          static void bobbing(Ctx& c) {   // декор плавно качается вверх-вниз по всему уровню
+              int step = std::max(4, int(2.0f * Ctx::SPEED / Ctx::U)), n = 0;
+              for (int col = c.start; col < c.end && n < 100; col += step, n++) {
+                  auto o = c.putNear(ID_MOVE, col, 165.f, true);
+                  if (auto e = fx(o)) {
+                      e->m_targetGroupID = 1;
+                      e->m_moveOffset = CCPoint{0.f, (n % 2) ? -30.f : 30.f};
+                      e->m_duration = 1.9f;
+                      e->m_easingType = static_cast<EasingType>(13);   // Sine InOut
+                  } else c.skipped++;
+              }
+          }
+          static void rainbowGround(Ctx& c, int n) {
+              int h0 = c.rnd(0, 359);
+              for (int i = 0; i < n; i++) colorTrig(c, ID_GROUND, 2 + i * (c.end - 2) / n, hsv(h0 + i * 360.f / n, 0.5f, 0.35f), 1.5f);
+          }
+          static void paletteSeq(Ctx& c, std::vector<HSV3> const& seq) {   // BG + Ground по готовой палитре
+              int n = (int)seq.size();
+              for (int i = 0; i < n; i++) {
+                  int col = 2 + i * (c.end - 2) / n;
+                  colorTrig(c, ID_BG, col, hsv(seq[i].h, seq[i].s, seq[i].v), i ? 3.f : 0.f);
+                  colorTrig(c, ID_GROUND, col + 1, hsv(seq[i].h, seq[i].s * 0.8f, seq[i].v * 0.8f), i ? 3.f : 0.f);
+              }
+          }
+
+          // ---------- Базовая постройка ----------
+          static void baseBuild(Ctx& c) {
+              const Params& p = c.p;
+              const float t = c.t;
+              std::vector<int> F;
+              for (int col = c.start + 4; col <= c.end - 4; col++) if (!c.isBlocked(col)) F.push_back(col);
+
+              const int maxCl = 1 + int(t * 3);
+              int minGap = std::max(2, 7 - int(t * 5));
+              std::vector<int> groups;
+              for (int rem = p.obst; rem > 0;) { int s = std::min(rem, c.rnd(1, maxCl)); groups.push_back(s); rem -= s; }
+              const int avail = (int)F.size() - 4;
+              auto needed = [&]() { int s = 0; for (int g : groups) s += g + minGap; return s; };
+              if (needed() > avail) minGap = 2;
+              int dropped = 0;
+              while (!groups.empty() && needed() > avail) { dropped += groups.back(); groups.pop_back(); }
+
+              std::vector<int> gStart, gSize;
+              if (!groups.empty()) {
+                  int slack = std::max(0, avail - needed());
+                  std::vector<int> cuts(groups.size());
+                  for (auto& x : cuts) x = c.rnd(0, slack);
+                  std::sort(cuts.begin(), cuts.end());
+                  int idx = 0, prev = 0;
+                  for (int i = 0; i < (int)groups.size(); i++) {
+                      idx += cuts[i] - prev; prev = cuts[i];
+                      int g = groups[i];
+                      while (idx + g - 1 < (int)F.size() && F[idx + g - 1] - F[idx] != g - 1) idx++;  // группа должна быть непрерывной
+                      if (idx + g - 1 >= (int)F.size()) { for (int j = i; j < (int)groups.size(); j++) dropped += groups[j]; break; }
+                      int col = F[idx];
+                      if (g == 1 && c.chance(t * 0.4f)) c.tryPut(ID_SAW_SMALL, col, 22.f);
+                      else {
+                          int id = c.chance(0.3f + 0.3f * t) ? ID_SMALL_SPIKE : ID_SPIKE;
+                          for (int j = 0; j < g; j++) c.tryPut(id, col + j, 15.f);
+                      }
+                      gStart.push_back(col); gSize.push_back(g);
+                      idx += g + minGap;
+                  }
+              }
+              if (dropped > 0) c.res.notes.push_back("Obstacles reduced by " + std::to_string(dropped) + " (no room for this duration)");
+
+              // орбы / пады
+              const int G = (int)gStart.size();
+              int kindsN = 1 + (t > 0.3f) + (t > 0.6f), orbsPlaced = 0;
+              for (int k = 0; k < p.orbs; k++) {
+                  int kind = c.rnd(0, kindsN - 1);
+                  int orbId = kBasicOrbs[kind * 2], padId = kBasicOrbs[kind * 2 + 1];
+                  bool pad = (k % 2) == 1;
+                  int s = G > 0 ? k / G : 0;
+                  GameObject* o = nullptr;
+                  if (G > 0) {
+                      int g = k % G;
+                      if (pad) for (int off = 3 + 2 * s; off <= 7 + 2 * s && !o; off++) o = c.tryPut(padId, gStart[g] - off, 15.f);
+                      if (!o) o = c.putNear(orbId, gStart[g] + gSize[g] / 2, 75.f + 30.f * (s % 3));
+                  } else {
+                      o = pad ? c.putNear(padId, c.rnd(c.start, c.end), 15.f) : c.putNear(orbId, c.rnd(c.start, c.end), 75.f);
+                  }
+                  if (o) orbsPlaced++;
+              }
+              if (orbsPlaced < p.orbs)
+                  c.res.notes.push_back("Orbs/Pads placed: " + std::to_string(orbsPlaced) + " of " + std::to_string(p.orbs));
+
+              // блоки: парящие полосы высоко над трассой
+              const int rowCount = 12;
+              const float row0 = 225.f;
+              const int cap = (c.end - c.start + 1) * rowCount;
+              int blocks = std::min(p.blocks, cap), placed = 0;
+              if (p.blocks > cap) c.res.notes.push_back("Blocks reduced to " + std::to_string(cap));
+              for (int tries = 0; placed < blocks && tries < blocks * 3 + 50; tries++) {
+                  int len = std::min(blocks - placed, c.rnd(2, 8));
+                  int col = c.rnd(c.start, c.end - len);
+                  float y = row0 + 30.f * c.rnd(0, rowCount - 1);
+                  for (int j = 0; j < len; j++) if (c.tryPut(ID_BLOCK, col + j, y)) placed++;
+              }
+              for (int r = 0; r < rowCount && placed < blocks; r++)
+                  for (int col = c.start; col <= c.end && placed < blocks; col++)
+                      if (c.tryPut(ID_BLOCK, col, row0 + 30.f * r)) placed++;
+
+              // триггеры Move/Alpha и BG
+              int moveN = 0, alphaN = 0;
+              for (int i = 0; i < p.trig; i++) {
+                  int col = c.start + (i + 1) * c.usable() / (p.trig + 1);
+                  bool move = (i % 2) == 0;
+                  auto o = c.putNear(move ? ID_MOVE : ID_ALPHA, col, 165.f, true);
+                  if (auto e = fx(o)) {
+                      e->m_targetGroupID = 1;
+                      if (move) { e->m_moveOffset = CCPoint{0.f, (moveN++ % 2 == 0) ? 60.f : -60.f}; e->m_duration = 1.f; }
+                      else      { e->m_opacity = (alphaN++ % 2 == 0) ? 0.3f : 1.f; e->m_duration = 0.5f; }
+                  }
+              }
+              for (int i = 0; i < p.bg; i++) {
+                  int col = c.start + (i + 1) * c.usable() / (p.bg + 1);
+                  colorTrig(c, ID_BG, col, ccColor3B{(GLubyte)c.rnd(10, 120), (GLubyte)c.rnd(10, 120), (GLubyte)c.rnd(40, 200)}, 1.f);
+              }
+
+              // декор
+              int decorPlaced = 0;
+              static const int kGround[] = {123, 124, 125, 126, 127, 128, 406, 407, 408, 414}, kAir[] = {131, 134};
+              for (int i = 0; i < p.decor; i++) {
+                  bool air = c.chance(0.35f);
+                  GameObject* o = air ? c.putNear(kAir[c.rnd(0, 1)], c.rnd(c.start, c.end), c.rnd(3, 6) * 30.f + 15.f, true)
+                                      : c.putNear(kGround[c.rnd(0, 9)], c.rnd(c.start, c.end), 15.f, true);
+                  if (o) { o->addToGroup(1); decorPlaced++; }
+              }
+              if (decorPlaced < p.decor)
+                  c.res.notes.push_back("Decor placed: " + std::to_string(decorPlaced) + " of " + std::to_string(p.decor));
+          }
+
+          // ---------- Каталог функций ----------
+          using FeatFn = std::function<void(Ctx&, int)>;
+          struct Feature {
+              std::string cat, name;
+              int phase;          // 0 = секции (до базы), 1 = после базы, -1 = пресет (меняет параметры формы)
+              int defAmount;
+              FeatFn run;
+              bool isPreset;
+              Params preset;
+          };
+          struct QueueItem { int idx; int amount; };
+          static std::vector<QueueItem> g_queue;
+
+          static std::vector<Feature>& catalog() {
+              static std::vector<Feature> f;
+              if (!f.empty()) return f;
+              auto add = [&](const char* cat, std::string name, int phase, int def, FeatFn fn) {
+                  f.push_back(Feature{cat, std::move(name), phase, def, std::move(fn), false, Params{}});
+              };
+
+              // 1) Patterns: шаблоны × тип шипа × зеркало
+              static const char* kPatterns[] = {
+                  "^", "^^", "^^^", "^.^", "^..^", "^...^", "^....^", "^.^.^", "^..^..^", "^^.^", "^.^^", "^^.^^", "^^..^^",
+                  "^^^.^^^", "^^...^^", "^^^^", "^^^^^", "^^.^.^^", "^.^.^.^", "^^^..^", "^..^^^", "^^^...^^^", "^.^..^^", "^^.^^.^^",
+                  "p..^^", "p...^^^", "p..^.^", "p.^^^", "q..^^^^", "r...^^^^^", "p.^.^", "p..^^.^^", "p^^^", "q...^^", "r.....^^^",
+                  "^^.o.^^", "^^^.o.^^^", "^..o..^^", "^.o.^", "^^o^^", "^^^.u.^^^", "^^.k.^^^^",
+                  "1^", "^1", "1^1", "1.^", "1..^^", "^^1", "2^^", "2.^^", "1^^1", "12", "123", "1234", "4321", "21", "121", "1^^^1",
+                  "2..2", "1.1.1", "11^^11", "1111", "22", "222", "1.2.3", "2^2", "3^^3", "1..1", "12321", "2.^.2",
+                  "S", "S.S", "S..S", "^S^", "S^S", "SS", "S..^^", "^^..S",
+              };
+              for (const char* raw : kPatterns) {
+                  std::string s = raw, r(s.rbegin(), s.rend());
+                  bool spike = s.find('^') != std::string::npos;
+                  for (int small = 0; small < (spike ? 2 : 1); small++)
+                      for (int rev = 0; rev < (r != s ? 2 : 1); rev++) {
+                          std::string use = rev ? r : s;
+                          int sid = small ? ID_SMALL_SPIKE : ID_SPIKE;
+                          add("Patterns", "[" + use + "]" + (spike ? (small ? " small" : " std") : "") + (rev ? " rev" : ""), 1, 2,
+                              [use, sid](Ctx& c, int n) { for (int i = 0; i < n; i++) if (!placePatternRandom(c, use, sid)) c.skipped++; });
+                      }
+              }
+
+              // 2) Random masks: длина × плотность
+              for (int len = 4; len <= 14; len++)
+                  for (int dens : {20, 35, 50, 65, 80})
+                      add("Random masks", "Mask len " + std::to_string(len) + " dens " + std::to_string(dens) + "%", 1, 2,
+                          [len, dens](Ctx& c, int n) {
+                              for (int k = 0; k < n; k++) {
+                                  std::string s(len, '.');
+                                  int run = 0;
+                                  for (int i = 1; i < len - 1; i++) {
+                                      bool sp = c.chance(dens / 100.f) && run < 4;
+                                      s[i] = sp ? '^' : '.';
+                                      run = sp ? run + 1 : 0;
+                                  }
+                                  if (s.find('^') == std::string::npos) s[len / 2] = '^';
+                                  if (!placePatternRandom(c, s, c.chance(0.5f) ? ID_SPIKE : ID_SMALL_SPIKE)) c.skipped++;
+                              }
+                          });
+
+              // 3) Structures
+              for (int h = 2; h <= 6; h++) {
+                  std::string up; for (int i = 1; i <= h; i++) up += char('0' + i);
+                  std::string down(up.rbegin(), up.rend());
+                  std::string pyr = up + std::string(down.begin() + 1, down.end());
+                  add("Structures", "Stairs up h" + std::to_string(h), 1, 2, [up](Ctx& c, int n) { for (int i = 0; i < n; i++) if (!placePatternRandom(c, up, ID_SPIKE)) c.skipped++; });
+                  add("Structures", "Stairs down h" + std::to_string(h), 1, 2, [down](Ctx& c, int n) { for (int i = 0; i < n; i++) if (!placePatternRandom(c, down, ID_SPIKE)) c.skipped++; });
+                  add("Structures", "Pyramid h" + std::to_string(h), 1, 1, [pyr](Ctx& c, int n) { for (int i = 0; i < n; i++) if (!placePatternRandom(c, pyr, ID_SPIKE)) c.skipped++; });
+              }
+              for (char row : {'a', 'b', 'c', 'd'})
+                  for (int len : {2, 3, 4, 6, 8, 12, 16}) {
+                      std::string pl(len, row);
+                      add("Structures", std::string("Platform row ") + std::to_string(row == 'a' ? 1 : row == 'b' ? 2 : row == 'c' ? 3 : 4) + " len " + std::to_string(len), 1, 2,
+                          [pl](Ctx& c, int n) { for (int i = 0; i < n; i++) if (!placePatternRandom(c, pl, ID_SPIKE)) c.skipped++; });
+                  }
+              for (char row : {'e', 'f', 'g'})
+                  for (int len : {5, 10, 20, 40}) {
+                      std::string pl(len, row);
+                      add("Structures", std::string("Roof ") + std::to_string(row == 'e' ? 6 : row == 'f' ? 8 : 10) + "m len " + std::to_string(len), 1, 2,
+                          [pl](Ctx& c, int n) { for (int i = 0; i < n; i++) if (!placePatternRandom(c, pl, ID_SPIKE)) c.skipped++; });
+                  }
+              for (int h = 1; h <= 3; h++)           // шипы на платформе
+                  for (int len : {3, 5, 7}) {
+                      std::string pl = std::string(1, char('a' + h - 1)) + std::string(len - 2, 'a' + h - 1) + std::string(1, char('a' + h - 1));
+                      add("Structures", "Platform+gap h" + std::to_string(h) + " len " + std::to_string(len), 1, 2,
+                          [pl](Ctx& c, int n) { for (int i = 0; i < n; i++) if (!placePatternRandom(c, pl, ID_SPIKE)) c.skipped++; });
+                  }
+
+              // 4) Game modes (порталы 13/47/111/660/745/1331)
+              static const int kModeIds[] = {13, 47, 111, 660, 745, 1331};
+              static const char* kModeNames[] = {"Ship", "Ball", "UFO", "Wave", "Robot", "Spider"};
+              for (int m = 0; m < 6; m++)
+                  for (int secs : {2, 3, 4, 6, 8, 10, 12, 15}) {
+                      int id = kModeIds[m];
+                      add("Game modes", std::string(kModeNames[m]) + " section " + std::to_string(secs) + "s", 0, 1,
+                          [id, secs](Ctx& c, int n) { for (int i = 0; i < n; i++) modeSection(c, id, (float)secs); });
+                  }
+
+              // 5) Speed
+              static const int kSpeedIds[] = {200, 202, 203, 1334};
+              static const char* kSpeedNames[] = {"Slow", "Fast", "Faster", "Fastest"};
+              for (int s = 0; s < 4; s++) {
+                  for (int secs : {2, 3, 4, 6, 8, 12}) {
+                      int id = kSpeedIds[s];
+                      add("Speed", std::string(kSpeedNames[s]) + " zone " + std::to_string(secs) + "s", 1, 1,
+                          [id, secs](Ctx& c, int n) { for (int i = 0; i < n; i++) zonePair(c, id, ID_SPEED_NORMAL, (float)secs); });
+                  }
+                  int id = kSpeedIds[s];
+                  add("Speed", std::string(kSpeedNames[s]) + " change (single)", 1, 1,
+                      [id](Ctx& c, int n) { for (int i = 0; i < n; i++) if (!c.putNear(id, c.rnd(c.start, c.end), 45.f, true)) c.skipped++; });
+              }
+
+              // 6) Portals: размер / зеркало / dual (пары «вход — выход»)
+              struct PP { const char* name; int in, out; };
+              static const PP kPairs[] = {{"Mini", 101, 99}, {"Mirror", 45, 46}, {"Dual", 286, 287}};
+              for (auto const& pp : kPairs)
+                  for (int secs : {1, 2, 3, 4, 6, 8, 10, 12}) {
+                      int a = pp.in, b = pp.out;
+                      add("Portals", std::string(pp.name) + " zone " + std::to_string(secs) + "s", 1, 1,
+                          [a, b, secs](Ctx& c, int n) { for (int i = 0; i < n; i++) zonePair(c, a, b, (float)secs); });
+                  }
+
+              // 7) Orbs / Pads
+              static const int kOrbIds[] = {36, 84, 141, 1022, 1333, 1330, 1704, 1751};
+              static const char* kOrbNames[] = {"Yellow", "Blue", "Pink", "Green", "Red", "Black", "Dash", "Rev.Dash"};
+              static const char* kArr[] = {"single", "row of 3", "ladder 5", "stack 2"};
+              for (int o = 0; o < 8; o++)
+                  for (int a = 0; a < 4; a++) {
+                      int id = kOrbIds[o];
+                      add("Orbs", std::string(kOrbNames[o]) + " orb " + kArr[a], 1, 3, [id, a](Ctx& c, int n) {
+                          for (int i = 0; i < n; i++) {
+                              int col = c.rnd(c.start, c.end - 12), placed = 0;
+                              if (a == 0) placed += c.putNear(id, col, 75.f) != nullptr;
+                              if (a == 1) for (int k = 0; k < 3; k++) placed += c.tryPut(id, col + k * 2, 75.f) != nullptr;
+                              if (a == 2) for (int k = 0; k < 5; k++) placed += c.tryPut(id, col + k * 2, 45.f + 30.f * k) != nullptr;
+                              if (a == 3) { placed += c.tryPut(id, col, 75.f) != nullptr; placed += c.tryPut(id, col, 135.f) != nullptr; }
+                              if (!placed) c.skipped++;
+                          }
+                      });
+                  }
+              static const int kPadIds[] = {35, 67, 140, 1332};
+              static const char* kPadNames[] = {"Yellow", "Blue", "Pink", "Red"};
+              static const char* kPadArr[] = {"single", "row of 3", "pad+orb combo"};
+              for (int p2 = 0; p2 < 4; p2++)
+                  for (int a = 0; a < 3; a++) {
+                      int id = kPadIds[p2];
+                      add("Pads", std::string(kPadNames[p2]) + " pad " + kPadArr[a], 1, 3, [id, a](Ctx& c, int n) {
+                          for (int i = 0; i < n; i++) {
+                              int col = c.rnd(c.start, c.end - 8), placed = 0;
+                              if (a == 0) placed += c.putNear(id, col, 15.f) != nullptr;
+                              if (a == 1) for (int k = 0; k < 3; k++) placed += c.tryPut(id, col + k * 3, 15.f) != nullptr;
+                              if (a == 2) { placed += c.tryPut(id, col, 15.f) != nullptr; placed += c.tryPut(36, col + 3, 135.f) != nullptr; }
+                              if (!placed) c.skipped++;
+                          }
+                      });
+                  }
+
+              // 8) Themes: оттенок × яркость → BG + Ground
+              static const char* kBright[] = {"dark", "mid", "bright"};
+              static const float kV[] = {0.25f, 0.45f, 0.7f};
+              for (int hue = 0; hue < 360; hue += 15)
+                  for (int b = 0; b < 3; b++) {
+                      float v = kV[b];
+                      add("Themes", "Hue " + std::to_string(hue) + " " + kBright[b], 1, 1, [hue, v](Ctx& c, int) {
+                          colorTrig(c, ID_BG, 2, hsv((float)hue, 0.6f, v), 0.f);
+                          colorTrig(c, ID_GROUND, 3, hsv((float)hue, 0.5f, v * 0.8f), 0.f);
+                      });
+                  }
+              for (int n : {3, 4, 6, 8, 10, 12, 16, 20, 24})
+                  for (int b = 0; b < 3; b++) {
+                      float v = kV[b];
+                      add("Rainbow BG", std::to_string(n) + " steps " + kBright[b], 1, 1, [n, v](Ctx& c, int) {
+                          int h0 = c.rnd(0, 359);
+                          for (int i = 0; i < n; i++)
+                              colorTrig(c, ID_BG, 2 + i * (c.end - 2) / n, hsv(h0 + i * 360.f / n, 0.6f, v), 1.5f);
+                      });
+                  }
+
+              // 9) Move / Alpha (управляют группой 1 = декор)
+              static const char* kDirN[] = {"up", "down", "left", "right"};
+              static const float kDX[] = {0, 0, -1, 1}, kDY[] = {1, -1, 0, 0};
+              for (int d = 0; d < 4; d++)
+                  for (int dist : {30, 60, 90, 150, 300}) {
+                      float dx = kDX[d] * dist, dy = kDY[d] * dist;
+                      add("Move", std::string("Move ") + kDirN[d] + " " + std::to_string(dist), 1, 4,
+                          [dx, dy](Ctx& c, int n) { moveTrig(c, dx, dy, 0, 1.f, n); });
+                  }
+              static const char* kEase[] = {"Ease InOut", "Ease In", "Ease Out", "Elastic InOut", "Elastic In", "Elastic Out", "Bounce InOut",
+                  "Bounce In", "Bounce Out", "Expo InOut", "Expo In", "Expo Out", "Sine InOut", "Sine In", "Sine Out", "Back InOut", "Back In", "Back Out"};
+              for (int e = 0; e < 18; e++)
+                  for (int dir : {0, 1}) {
+                      float dy = dir ? -60.f : 60.f;
+                      add("Move", std::string("Move ") + (dir ? "down" : "up") + " 60 " + kEase[e], 1, 4,
+                          [dy, e](Ctx& c, int n) { moveTrig(c, 0.f, dy, e + 1, 1.5f, n); });
+                  }
+              for (int n2 : {2, 4, 6, 8, 12})
+                  add("Move", "Wobble x" + std::to_string(n2), 1, 1, [n2](Ctx& c, int) {
+                      for (int i = 0; i < n2; i++) moveTrig(c, 0.f, (i % 2) ? -30.f : 30.f, 13, 0.6f, 1);
+                  });
+              for (int op : {0, 25, 50, 75, 100})
+                  for (float dur : {0.25f, 1.f, 3.f})
+                      add("Alpha", "Alpha " + std::to_string(op) + "% in " + std::to_string((int)(dur * 100)) + "cs", 1, 3,
+                          [op, dur](Ctx& c, int n) { alphaTrig(c, op / 100.f, dur, n); });
+
+              // 10) Decor: ID × раскладка
+              struct DI { const char* name; int id; bool ground; };
+              static const DI kDecor[] = {
+                  {"Bush A", 123, true}, {"Bush B", 124, true}, {"Bush C", 125, true}, {"Bush D", 126, true}, {"Bush E", 127, true}, {"Bush F", 128, true},
+                  {"Bush ch1 A", 461, true}, {"Bush ch1 B", 462, true}, {"Bush ch1 C", 463, true}, {"Bush ch1 D", 464, true}, {"Bush ch1 E", 465, true}, {"Bush ch1 F", 466, true},
+                  {"Small cloud", 131, false}, {"Diamond rod", 134, true},
+                  {"Grass A", 406, true}, {"Grass B", 407, true}, {"Grass C", 408, true}, {"Grass D", 414, true},
+                  {"Long chain", 41, false}, {"Letter D", 1755, false}, {"Letter J", 1813, false}, {"Letter S", 1829, false}, {"Letter H", 1859, false},
+              };
+              static const char* kLay[] = {"scatter", "row", "cluster", "every 2nd", "diagonal up", "diagonal down"};
+              for (auto const& d : kDecor)
+                  for (int lay = 0; lay < 6; lay++) {
+                      int id = d.id; bool g = d.ground;
+                      add("Decor", std::string(d.name) + " " + kLay[lay], 1, 12, [id, g, lay](Ctx& c, int n) { decorLayout(c, id, g, lay, n); });
+                  }
+
+              // 12) Utility (9)
+              add("Utility", "Undo last build", -2, 0, FeatFn{});   // действие: удаляет объекты прошлой постройки (см. UI)
+              add("Utility", "Start pos every 5s", 1, 1, [](Ctx& c, int) { startPositions(c, 5.f); });
+              add("Utility", "Start pos every 10s", 1, 1, [](Ctx& c, int) { startPositions(c, 10.f); });
+              add("Utility", "End trigger at finish", 1, 1, [](Ctx& c, int) { endTrigger(c); });
+              add("Utility", "Breather zone 3s (empty)", 0, 1, [](Ctx& c, int n) { for (int i = 0; i < n; i++) reserveZone(c, 3.f); });
+              add("Utility", "Breather zone 6s (empty)", 0, 1, [](Ctx& c, int n) { for (int i = 0; i < n; i++) reserveZone(c, 6.f); });
+              add("Utility", "Hide player zone 3s", 1, 1, [](Ctx& c, int n) { for (int i = 0; i < n; i++) zonePair(c, 1612, 1613, 3.f, 195.f); });
+              add("Utility", "Trail off zone 4s", 1, 1, [](Ctx& c, int n) { for (int i = 0; i < n; i++) zonePair(c, 33, 32, 4.f, 195.f); });
+              add("Utility", "BG effect off zone 6s", 1, 1, [](Ctx& c, int n) { for (int i = 0; i < n; i++) zonePair(c, 1819, 1818, 6.f, 195.f); });
+
+              // 13) Hazards+ (8)
+              add("Hazards+", "Metronome spikes every 8", 1, 1, [](Ctx& c, int) { metronome(c, 8, false); });
+              add("Hazards+", "Metronome pad+spike every 10", 1, 1, [](Ctx& c, int) { metronome(c, 10, true); });
+              add("Hazards+", "Saw gauntlet (3 medium) [M..M..M]", 1, 2,
+                  [](Ctx& c, int n) { for (int i = 0; i < n; i++) if (!placePatternRandom(c, "M..M..M", ID_SPIKE)) c.skipped++; });
+              add("Hazards+", "Big saw single [L]", 1, 2,
+                  [](Ctx& c, int n) { for (int i = 0; i < n; i++) if (!placePatternRandom(c, "L", ID_SPIKE)) c.skipped++; });
+              add("Hazards+", "Spike staircase [^1^2^3]", 1, 2,
+                  [](Ctx& c, int n) { for (int i = 0; i < n; i++) if (!placePatternRandom(c, "^1^2^3", ID_SPIKE)) c.skipped++; });
+              add("Hazards+", "Yellow orbs over spikes [AAA]", 1, 2,
+                  [](Ctx& c, int n) { for (int i = 0; i < n; i++) if (!placePatternRandom(c, "AAA", ID_SPIKE)) c.skipped++; });
+              add("Hazards+", "Blue orbs over spikes [BB]", 1, 2,
+                  [](Ctx& c, int n) { for (int i = 0; i < n; i++) if (!placePatternRandom(c, "BB", ID_SPIKE)) c.skipped++; });
+              add("Hazards+", "Pink orb over spike [C]", 1, 2,
+                  [](Ctx& c, int n) { for (int i = 0; i < n; i++) if (!placePatternRandom(c, "C", ID_SPIKE)) c.skipped++; });
+
+              // 14) Effects (8)
+              add("Effects", "Beat flash 0.5s", 1, 1, [](Ctx& c, int) { beatFlash(c, 0.5f); });
+              add("Effects", "Beat flash 1s", 1, 1, [](Ctx& c, int) { beatFlash(c, 1.f); });
+              add("Effects", "Decor fade-in intro", 1, 1, [](Ctx& c, int) { alphaAt(c, 2, 0.f, 0.f); alphaAt(c, 14, 1.f, 2.f); });
+              add("Effects", "Decor bobbing (whole level)", 1, 1, [](Ctx& c, int) { bobbing(c); });
+              add("Effects", "Rainbow ground 8 steps", 1, 1, [](Ctx& c, int) { rainbowGround(c, 8); });
+              add("Effects", "Palette: Sunset", 1, 1, [](Ctx& c, int) {
+                  paletteSeq(c, {{270, .6f, .25f}, {300, .6f, .35f}, {340, .65f, .5f}, {15, .7f, .6f}, {35, .7f, .65f}}); });
+              add("Effects", "Palette: Ocean", 1, 1, [](Ctx& c, int) {
+                  paletteSeq(c, {{205, .7f, .2f}, {195, .7f, .3f}, {180, .6f, .4f}, {170, .6f, .35f}, {210, .7f, .25f}}); });
+              add("Effects", "Palette: Neon night", 1, 1, [](Ctx& c, int) {
+                  paletteSeq(c, {{280, .9f, .15f}, {300, .9f, .3f}, {190, .9f, .3f}, {320, .9f, .3f}, {260, .9f, .2f}}); });
+
+              // 15) Presets: сложность × длительность (меняют параметры основной формы)
+              for (int d = 0; d < (int)kDiffs.size(); d++)
+                  for (int dur : {15, 30, 45, 60, 90, 120}) {
+                      Params pr; float t = d / float(kDiffs.size() - 1);
+                      pr.dur = dur; pr.diff = d;
+                      pr.obst = int(dur * (1.f + 1.5f * t)); pr.blocks = dur * 10; pr.decor = int(dur * 1.3f);
+                      pr.trig = std::max(2, dur / 4); pr.bg = std::max(2, dur / 5); pr.orbs = pr.obst * 2 / 3;
+                      f.push_back(Feature{"Presets", std::string(kDiffs[d]) + " " + std::to_string(dur) + "s", -1, 0, FeatFn{}, true, pr});
+                  }
+              return f;
+          }
+
+          static std::vector<std::string> categories() {
+              std::vector<std::string> out;
+              for (auto const& x : catalog()) if (std::find(out.begin(), out.end(), x.cat) == out.end()) out.push_back(x.cat);
+              return out;
+          }
+          static std::vector<int> itemsOf(std::string const& cat) {
+              std::vector<int> out;
+              auto& c = catalog();
+              for (int i = 0; i < (int)c.size(); i++) if (c[i].cat == cat) out.push_back(i);
+              return out;
+          }
+
+          static Result buildLevel(LevelEditorLayer* l, Params p, std::vector<QueueItem> const& q) {
+              Ctx c(l, p);
+              auto& cat = catalog();
+              for (auto const& it : q) if (cat[it.idx].phase == 0) cat[it.idx].run(c, it.amount);
+              baseBuild(c);
+              for (auto const& it : q) if (cat[it.idx].phase == 1) cat[it.idx].run(c, it.amount);
+              if (c.skipped > 0) c.res.notes.push_back(std::to_string(c.skipped) + " placements skipped (no free room)");
+              l->recreateGroups();   // пересобрать группы редактора (декор в группе 1)
+              return c.res;
+          }
+
+          // ===END_LOGIC===
+
+          // ---------- UI ----------
+          static std::vector<Ref<GameObject>> g_lastBuild;   // объекты последней постройки
+
+          static int undoLastBuild(LevelEditorLayer* l) {
+              int n = 0;
+              if (!l) return 0;
+              auto all = l->getAllObjects();
+              for (auto& o : g_lastBuild)
+                  if (o.data() && all && all->containsObject(o.data())) { l->removeObject(o.data(), true); n++; }
+              g_lastBuild.clear();
+              if (n > 0) l->recreateGroups();
+              return n;
+          }
+
+          class AutoBuildPopup : public Popup {
+          protected:
+              LevelEditorLayer* m_lel = nullptr;
+              std::vector<TextInput*> m_inputs;
+              CCLabelBMFont* m_diffLabel = nullptr;
+              CCLabelBMFont* m_queueLabel = nullptr;
+              int m_diff = 14;
+
+              CCMenuItemSpriteExtra* arrow(bool right, SEL_MenuHandler sel, float x, float y) {
+                  auto spr = CCSprite::createWithSpriteFrameName("GJ_arrow_01_001.png");
+                  spr->setScale(0.5f);
+                  spr->setFlipX(right);
+                  auto btn = CCMenuItemSpriteExtra::create(spr, this, sel);
+                  m_buttonMenu->addChildAtPosition(btn, Anchor::Center, {x, y});
+                  return btn;
+              }
+
+              bool init(LevelEditorLayer* l) {
+                  if (!Popup::init(340.f, 300.f)) return false;
+                  m_lel = l;
+                  this->setTitle("Auto Level Builder");
+
+                  const char* labels[] = {"Duration (sec)", "Blocks", "Decor", "Obstacles", "Triggers", "BG Triggers", "Orbs/Pads", "Seed (0=rnd)"};
+                  const char* defs[]   = {"30", "300", "40", "54", "8", "7", "36", "0"};
+                  for (int i = 0; i < 8; i++) {
+                      float y = 105.f - i * 21.f;
+                      auto lbl = CCLabelBMFont::create(labels[i], "bigFont.fnt");
+                      lbl->setScale(0.4f);
+                      lbl->setAnchorPoint({0.f, 0.5f});
+                      m_mainLayer->addChildAtPosition(lbl, Anchor::Center, {-150.f, y});
+                      auto in = TextInput::create(100.f, "0", "bigFont.fnt");
+                      in->setFilter("0123456789");
+                      in->setMaxCharCount(9);
+                      in->setString(defs[i]);
+                      in->setScale(0.65f);
+                      m_mainLayer->addChildAtPosition(in, Anchor::Center, {100.f, y});
+                      m_inputs.push_back(in);
+                  }
+                  arrow(false, menu_selector(AutoBuildPopup::onPrev), -130.f, -68.f);
+                  arrow(true, menu_selector(AutoBuildPopup::onNext), 130.f, -68.f);
+                  m_diffLabel = CCLabelBMFont::create(kDiffs[m_diff], "goldFont.fnt");
+                  m_diffLabel->setScale(0.65f);
+                  m_mainLayer->addChildAtPosition(m_diffLabel, Anchor::Center, {0.f, -68.f});
+
+                  m_queueLabel = CCLabelBMFont::create("", "chatFont.fnt");
+                  m_queueLabel->setScale(0.7f);
+                  m_mainLayer->addChildAtPosition(m_queueLabel, Anchor::Center, {0.f, -92.f});
+                  refreshQueueLabel();
+
+                  auto feat = CCMenuItemSpriteExtra::create(ButtonSprite::create("Features"), this, menu_selector(AutoBuildPopup::onFeatures));
+                  auto build = CCMenuItemSpriteExtra::create(ButtonSprite::create("Build"), this, menu_selector(AutoBuildPopup::onBuild));
+                  m_buttonMenu->addChildAtPosition(feat, Anchor::Center, {-75.f, -122.f});
+                  m_buttonMenu->addChildAtPosition(build, Anchor::Center, {75.f, -122.f});
+                  return true;
+              }
+
+              void onPrev(CCObject*) { m_diff = (m_diff + (int)kDiffs.size() - 1) % (int)kDiffs.size(); m_diffLabel->setString(kDiffs[m_diff]); }
+              void onNext(CCObject*) { m_diff = (m_diff + 1) % (int)kDiffs.size(); m_diffLabel->setString(kDiffs[m_diff]); }
+              void onFeatures(CCObject*);
+
+              void onBuild(CCObject*) {
+                  auto val = [&](int i, int lo, int hi) {
+                      int v = utils::numFromString<int>(m_inputs[i]->getString()).unwrapOr(0);
+                      return std::clamp(v, lo, hi);
+                  };
+                  Params p;
+                  p.dur = val(0, 5, 600);   p.blocks = val(1, 0, 3000); p.decor = val(2, 0, 3000); p.obst = val(3, 0, 2000);
+                  p.trig = val(4, 0, 500);  p.bg = val(5, 0, 500);      p.orbs = val(6, 0, 2000);
+                  p.seed = val(7, 0, 2000000000); p.diff = m_diff;
+                  if (!m_lel) return;
+                  Result r = buildLevel(m_lel, p, g_queue);
+                  g_lastBuild.clear();
+                  for (auto* o : r.objs) g_lastBuild.push_back(o);
+                  std::string msg = "Created " + std::to_string(r.created) + " objects.";
+                  if (r.notes.empty()) {
+                      Notification::create(msg, NotificationIcon::Success)->show();
+                  } else {
+                      for (auto const& n : r.notes) msg += "\n" + n;
+                      FLAlertLayer::create("Auto Build", msg, "OK")->show();
+                  }
+                  this->onClose(nullptr);
+              }
+
+          public:
+              LevelEditorLayer* lel() const { return m_lel; }
+              void refreshQueueLabel() {
+                  m_queueLabel->setString(("Queued features: " + std::to_string(g_queue.size()) + "  |  Catalog: " + std::to_string(catalog().size())).c_str());
+              }
+              void applyParams(Params const& p) {
+                  const int v[] = {p.dur, p.blocks, p.decor, p.obst, p.trig, p.bg, p.orbs, p.seed};
+                  for (int i = 0; i < 8; i++) m_inputs[i]->setString(std::to_string(v[i]));
+                  m_diff = p.diff;
+                  m_diffLabel->setString(kDiffs[m_diff]);
+              }
+              static AutoBuildPopup* create(LevelEditorLayer* l) {
+                  auto ret = new AutoBuildPopup();
+                  if (ret->init(l)) { ret->autorelease(); return ret; }
+                  delete ret;
+                  return nullptr;
+              }
+          };
+
+          class FeaturePopup : public Popup {
+          protected:
+              Ref<AutoBuildPopup> m_parent;
+              std::vector<std::string> m_cats;
+              std::vector<int> m_items;
+              int m_cat = 0, m_item = 0;
+              CCLabelBMFont *m_catLabel = nullptr, *m_nameLabel = nullptr, *m_idxLabel = nullptr, *m_status = nullptr;
+              TextInput* m_amount = nullptr;
+
+              void fit(CCLabelBMFont* lbl, float maxW, float base) {
+                  lbl->setScale(base);
+                  float w = lbl->getContentSize().width * base;
+                  if (w > maxW) lbl->setScale(base * maxW / w);
+              }
+              CCMenuItemSpriteExtra* arrow(bool right, SEL_MenuHandler sel, float x, float y) {
+                  auto spr = CCSprite::createWithSpriteFrameName("GJ_arrow_01_001.png");
+                  spr->setScale(0.45f);
+                  spr->setFlipX(right);
+                  auto btn = CCMenuItemSpriteExtra::create(spr, this, sel);
+                  m_buttonMenu->addChildAtPosition(btn, Anchor::Center, {x, y});
+                  return btn;
+              }
+              CCMenuItemSpriteExtra* textBtn(const char* txt, SEL_MenuHandler sel, float x, float y, float scale = 0.6f) {
+                  auto spr = ButtonSprite::create(txt);
+                  spr->setScale(scale);
+                  auto btn = CCMenuItemSpriteExtra::create(spr, this, sel);
+                  m_buttonMenu->addChildAtPosition(btn, Anchor::Center, {x, y});
+                  return btn;
+              }
+
+              bool init(AutoBuildPopup* parent) {
+                  if (!Popup::init(340.f, 300.f)) return false;
+                  m_parent = parent;
+                  m_cats = categories();
+                  this->setTitle("Features");
+
+                  arrow(false, menu_selector(FeaturePopup::onCatPrev), -140.f, 100.f);
+                  arrow(true, menu_selector(FeaturePopup::onCatNext), 140.f, 100.f);
+                  m_catLabel = CCLabelBMFont::create("", "goldFont.fnt");
+                  m_mainLayer->addChildAtPosition(m_catLabel, Anchor::Center, {0.f, 100.f});
+
+                  textBtn("-10", menu_selector(FeaturePopup::onPrev10), -150.f, 66.f, 0.4f);
+                  arrow(false, menu_selector(FeaturePopup::onPrev), -118.f, 66.f);
+                  arrow(true, menu_selector(FeaturePopup::onNext), 118.f, 66.f);
+                  textBtn("+10", menu_selector(FeaturePopup::onNext10), 150.f, 66.f, 0.4f);
+                  m_nameLabel = CCLabelBMFont::create("", "bigFont.fnt");
+                  m_mainLayer->addChildAtPosition(m_nameLabel, Anchor::Center, {0.f, 66.f});
+                  m_idxLabel = CCLabelBMFont::create("", "chatFont.fnt");
+                  m_idxLabel->setScale(0.7f);
+                  m_mainLayer->addChildAtPosition(m_idxLabel, Anchor::Center, {0.f, 42.f});
+
+                  auto lbl = CCLabelBMFont::create("Amount", "bigFont.fnt");
+                  lbl->setScale(0.4f);
+                  m_mainLayer->addChildAtPosition(lbl, Anchor::Center, {-40.f, 14.f});
+                  m_amount = TextInput::create(80.f, "1", "bigFont.fnt");
+                  m_amount->setFilter("0123456789");
+                  m_amount->setMaxCharCount(3);
+                  m_amount->setScale(0.65f);
+                  m_mainLayer->addChildAtPosition(m_amount, Anchor::Center, {40.f, 14.f});
+
+                  textBtn("Add", menu_selector(FeaturePopup::onAdd), -80.f, -20.f);
+                  textBtn("Random", menu_selector(FeaturePopup::onRandom), 80.f, -20.f);
+                  textBtn("Add 20 random", menu_selector(FeaturePopup::onSurprise), -70.f, -56.f, 0.5f);
+                  textBtn("Clear queue", menu_selector(FeaturePopup::onClear), 85.f, -56.f, 0.5f);
+
+                  m_status = CCLabelBMFont::create("", "chatFont.fnt");
+                  m_status->setScale(0.7f);
+                  m_mainLayer->addChildAtPosition(m_status, Anchor::Center, {0.f, -92.f});
+                  textBtn("Done", menu_selector(FeaturePopup::onDone), 0.f, -122.f);
+
+                  setCat(0);
+                  return true;
+              }
+
+              void setCat(int c) {
+                  m_cat = (c + (int)m_cats.size()) % (int)m_cats.size();
+                  m_items = itemsOf(m_cats[m_cat]);
+                  m_item = 0;
+                  m_catLabel->setString(m_cats[m_cat].c_str());
+                  fit(m_catLabel, 220.f, 0.7f);
+                  refreshItem();
+              }
+              void refreshItem() {
+                  auto const& f = catalog()[m_items[m_item]];
+                  m_nameLabel->setString(f.name.c_str());
+                  fit(m_nameLabel, 215.f, 0.45f);
+                  m_idxLabel->setString((std::to_string(m_item + 1) + " / " + std::to_string(m_items.size())).c_str());
+                  m_amount->setString((f.isPreset || f.phase == -2) ? "1" : std::to_string(f.defAmount));
+                  refreshStatus();
+              }
+              void refreshStatus() {
+                  m_status->setString(("Queue: " + std::to_string(g_queue.size()) + "  |  Catalog: " + std::to_string(catalog().size())).c_str());
+                  m_parent->refreshQueueLabel();
+              }
+              void step(int d) { m_item = ((m_item + d) % (int)m_items.size() + (int)m_items.size()) % (int)m_items.size(); refreshItem(); }
+              void onCatPrev(CCObject*) { setCat(m_cat - 1); }
+              void onCatNext(CCObject*) { setCat(m_cat + 1); }
+              void onPrev(CCObject*) { step(-1); }
+              void onNext(CCObject*) { step(1); }
+              void onPrev10(CCObject*) { step(-10); }
+              void onNext10(CCObject*) { step(10); }
+
+              void addCurrent() {
+                  int idx = m_items[m_item];
+                  auto const& f = catalog()[idx];
+                  if (f.phase == -2) {   // действие: Undo last build
+                      int n = undoLastBuild(m_parent->lel());
+                      Notification::create(n ? "Removed " + std::to_string(n) + " objects" : std::string("Nothing to undo"),
+                                           n ? NotificationIcon::Success : NotificationIcon::Warning)->show();
+                      return;
+                  }
+                  if (f.isPreset) {
+                      m_parent->applyParams(f.preset);
+                      Notification::create("Preset loaded: " + f.name, NotificationIcon::Success)->show();
+                      return;
+                  }
+                  int amount = std::clamp(utils::numFromString<int>(m_amount->getString()).unwrapOr(1), 1, 500);
+                  g_queue.push_back({idx, amount});
+                  refreshStatus();
+              }
+              void onAdd(CCObject*) { addCurrent(); }
+              void onRandom(CCObject*) {
+                  if (catalog()[m_items[0]].isPreset) { step(rand() % (int)m_items.size()); addCurrent(); return; }
+                  do { m_item = rand() % (int)m_items.size(); } while (catalog()[m_items[m_item]].phase == -2 && m_items.size() > 1);
+                  refreshItem();
+                  addCurrent();
+              }
+              void onSurprise(CCObject*) {
+                  auto& c = catalog();
+                  for (int k = 0; k < 20; k++) {
+                      int idx;
+                      do { idx = rand() % (int)c.size(); } while (c[idx].isPreset || c[idx].phase == -2);
+                      g_queue.push_back({idx, c[idx].defAmount});
+                  }
+                  refreshStatus();
+              }
+              void onClear(CCObject*) { g_queue.clear(); refreshStatus(); }
+              void onDone(CCObject*) { this->onClose(nullptr); }
+
+          public:
+              static FeaturePopup* create(AutoBuildPopup* parent) {
+                  auto ret = new FeaturePopup();
+                  if (ret->init(parent)) { ret->autorelease(); return ret; }
+                  delete ret;
+                  return nullptr;
+              }
+          };
+
+          void AutoBuildPopup::onFeatures(CCObject*) {
+              if (auto p = FeaturePopup::create(this)) p->show();
+          }
+
+          // ---------- Кнопка в редакторе ----------
+          class $modify(ABEditorUI, EditorUI) {
+              bool init(LevelEditorLayer* lel) {
+                  if (!EditorUI::init(lel)) return false;
+                  auto spr = ButtonSprite::create("Auto Build");
+                  spr->setScale(0.5f);
+                  auto btn = CCMenuItemSpriteExtra::create(spr, this, menu_selector(ABEditorUI::onAutoBuild));
+                  auto menu = CCMenu::create();
+                  menu->addChild(btn);
+                  auto ws = CCDirector::get()->getWinSize();
+                  menu->setPosition({ws.width / 2.f, ws.height - 20.f});
+                  this->addChild(menu, 100);
+                  return true;
+              }
+              void onAutoBuild(CCObject*) {
+                  if (!m_editorLayer) return;
+                  if (auto popup = AutoBuildPopup::create(m_editorLayer)) popup->show();
+              }
+          };
+          MAINCPP_EOF
+
+      - name: Build the mod
+        id: build
+        uses: geode-sdk/build-geode-mod@main
+        with:
+          sdk: latest
+          target: ${{ matrix.config.target }}
+
+      - name: Upload .geode
+        uses: actions/upload-artifact@v4
+        with:
+          name: LevelAutoBuilder-${{ matrix.config.name }}
+          path: ${{ steps.build.outputs.build-output }}
